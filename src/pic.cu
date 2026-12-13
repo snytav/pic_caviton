@@ -138,6 +138,18 @@ struct Config {
     double buffer_width = 0.0;  // in lambda_De
     double damp_rate = 0.0;     // velocity damping rate in buffer
 
+    // Caviton census.  The density field is smoothed over a 3x3 stencil and
+    // compared to the local (x-averaged) background; a census hit must be a
+    // strict local minimum, deeper than both a relative depth and a multiple
+    // of the local density rms, and sit in a strong field.
+    double caviton_depth = 0.20; // relative depletion vs. row background
+    double caviton_noise = 3.0;  // minimum depletion in local rms units
+    double caviton_field = 0.20; // |E| threshold
+
+    // Window (in diagnostic samples) for the phase-averaged W/nTe.  0 selects
+    // one plasma period, 2*pi/(dt*diag_every), automatically.
+    int w_avg_samples = 0;
+
     int px = 1;
     int pz = 1;
 
@@ -208,6 +220,10 @@ static Config read_config(const std::string& path) {
         else if (k == "phi_right") c.phi_right = std::stod(v);
         else if (k == "buffer_width") c.buffer_width = std::stod(v);
         else if (k == "damp_rate") c.damp_rate = std::stod(v);
+        else if (k == "caviton_depth") c.caviton_depth = std::stod(v);
+        else if (k == "caviton_noise") c.caviton_noise = std::stod(v);
+        else if (k == "caviton_field") c.caviton_field = std::stod(v);
+        else if (k == "w_avg_samples") c.w_avg_samples = std::stoi(v);
         else if (k == "px") c.px = std::stoi(v);
         else if (k == "pz") c.pz = std::stoi(v);
         else if (k == "ion_mobile") c.ion_mobile = parse_bool(v);
@@ -830,30 +846,90 @@ __device__ __forceinline__ void atomicMinDouble(double* addr, double val) {
     }
 }
 
-__global__ void caviton_census_kernel(const double* __restrict__ ne,
+__global__ void smooth_density_kernel(const double* __restrict__ ne,
+                                      double* __restrict__ nes,
+                                      int Nx, int Nz) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int j = blockIdx.y * blockDim.y + threadIdx.y;
+    if (i >= Nx || j >= Nz) return;
+    int im = (i - 1 + Nx) % Nx;
+    int ip = (i + 1) % Nx;
+    int jm = (j > 0) ? j - 1 : 0;
+    int jp = (j < Nz - 1) ? j + 1 : Nz - 1;
+    double s = 0.0;
+    for (int jj = jm; jj <= jp; ++jj) {
+        const double* row = ne + (size_t)jj * Nx;
+        s += row[im] + row[i] + row[ip];
+    }
+    int cnt = 3 * (jp - jm + 1);
+    nes[(size_t)j * Nx + i] = s / (double)cnt;
+}
+
+// Per-row mean and rms of the smoothed density.  One CUDA block per z row.
+__global__ void row_mean_rms_kernel(const double* __restrict__ nes,
+                                    double* __restrict__ bg,
+                                    double* __restrict__ sd,
+                                    int Nx, int Nz) {
+    int j = blockIdx.x;
+    if (j >= Nz) return;
+    __shared__ double ssum[256];
+    __shared__ double ssq[256];
+    int tid = threadIdx.x;
+    double sum = 0.0, sq = 0.0;
+    const double* row = nes + (size_t)j * Nx;
+    for (int i = tid; i < Nx; i += blockDim.x) {
+        double v = row[i];
+        sum += v;
+        sq += v * v;
+    }
+    ssum[tid] = sum;
+    ssq[tid] = sq;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            ssum[tid] += ssum[tid + s];
+            ssq[tid] += ssq[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        double m = ssum[0] / (double)Nx;
+        double var = ssq[0] / (double)Nx - m * m;
+        bg[j] = m;
+        sd[j] = sqrt(var > 0.0 ? var : 0.0);
+    }
+}
+
+// Census on the smoothed density.  A hit is a strict 4-neighbour minimum that
+// is deeper than max(caviton_depth*bg, caviton_noise*sd) below the local
+// background, with |E| above caviton_field.  This suppresses shot-noise minima
+// that the raw-cell detector counted as cavitons.
+__global__ void caviton_census_kernel(const double* __restrict__ nes,
+                                      const double* __restrict__ bg,
+                                      const double* __restrict__ sd,
                                       const double* __restrict__ Ex,
                                       const double* __restrict__ Ez,
                                       int Nx, int Nz, double depth_thr,
-                                      double field_thr, int* count,
-                                      double* min_depth) {
+                                      double noise_k, double field_thr,
+                                      int* count, double* min_depth) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     int j = blockIdx.y * blockDim.y + threadIdx.y;
     if (i >= Nx || j >= Nz) return;
     if (j < 1 || j > Nz - 2) return;
     size_t idx = (size_t)j * Nx + i;
-    double n0 = ne[idx];
+    double n0 = nes[idx];
     int ip = (i + 1) % Nx;
     int im = (i - 1 + Nx) % Nx;
-    // local minimum of density and strong field
-    bool is_min = (n0 <= ne[j * Nx + ip]) && (n0 <= ne[j * Nx + im])
-               && (n0 <= ne[(j + 1) * Nx + i])
-               && (n0 <= ne[(j - 1) * Nx + i]);
+    bool is_min = (n0 < nes[j * Nx + ip]) && (n0 < nes[j * Nx + im])
+               && (n0 < nes[(j + 1) * Nx + i])
+               && (n0 < nes[(j - 1) * Nx + i]);
+    double depth = bg[j] - n0;
+    double need = fmax(depth_thr * bg[j], noise_k * sd[j]);
     double e2 = Ex[idx] * Ex[idx] + Ez[idx] * Ez[idx];
-    if (is_min && (1.0 - n0) > depth_thr
-        && e2 > field_thr * field_thr) {
+    if (is_min && depth > need && e2 > field_thr * field_thr) {
         atomicAdd(count, 1);
-        double depth = 1.0 - n0;
-        atomicMinDouble(min_depth, depth);
+        double rel = (bg[j] > 1e-12) ? depth / bg[j] : 0.0;
+        atomicMinDouble(min_depth, rel);
     }
 }
 
@@ -1301,24 +1377,42 @@ static void species_stats(const Grid& g, const Species& sp,
     }
 }
 
-static int caviton_census(const Grid& g, const double* d_ne,
-                          const double* d_Ex, const double* d_Ez) {
+static int caviton_census(const Grid& g, const Config& c,
+                          const double* d_ne, const double* d_Ex,
+                          const double* d_Ez) {
+    size_t n = g.nfield;
+    double* d_nes = nullptr;
+    double* d_bg = nullptr;
+    double* d_sd = nullptr;
     int* d_count = nullptr;
     double* d_min = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_nes, n * sizeof(double)));
+    CUDA_CHECK(cudaMalloc(&d_bg, (size_t)g.Nz * sizeof(double)));
+    CUDA_CHECK(cudaMalloc(&d_sd, (size_t)g.Nz * sizeof(double)));
     CUDA_CHECK(cudaMalloc(&d_count, sizeof(int)));
     CUDA_CHECK(cudaMalloc(&d_min, sizeof(double)));
     CUDA_CHECK(cudaMemset(d_count, 0, sizeof(int)));
     double big = 1e30;
     CUDA_CHECK(cudaMemcpy(d_min, &big, sizeof(double),
                           cudaMemcpyHostToDevice));
+
     dim3 block(16, 16);
     dim3 grid((g.Nx + block.x - 1) / block.x,
               (g.Nz + block.y - 1) / block.y);
-    caviton_census_kernel<<<grid, block>>>(d_ne, d_Ex, d_Ez, g.Nx, g.Nz,
-                                           0.10, 0.20, d_count, d_min);
+
+    smooth_density_kernel<<<grid, block>>>(d_ne, d_nes, g.Nx, g.Nz);
+    row_mean_rms_kernel<<<g.Nz, 256>>>(d_nes, d_bg, d_sd, g.Nx, g.Nz);
+    caviton_census_kernel<<<grid, block>>>(d_nes, d_bg, d_sd, d_Ex, d_Ez,
+                                           g.Nx, g.Nz, c.caviton_depth,
+                                           c.caviton_noise, c.caviton_field,
+                                           d_count, d_min);
+
     int count = 0;
     CUDA_CHECK(cudaMemcpy(&count, d_count, sizeof(int),
                           cudaMemcpyDeviceToHost));
+    cudaFree(d_nes);
+    cudaFree(d_bg);
+    cudaFree(d_sd);
     cudaFree(d_count);
     cudaFree(d_min);
     return count;
@@ -1554,7 +1648,7 @@ static void write_diag(const Grid& g, const Config& c, int step, double time,
 
     compute_densities(g, c, electrons, ions, beam,
                       const_cast<double*>(d_ne), const_cast<double*>(d_ni));
-    int cav = caviton_census(g, d_ne, d_Ex, d_Ez);
+    int cav = caviton_census(g, c, d_ne, d_Ex, d_Ez);
 
     long long ne = electrons.n, ni = ions.n, nb = beam.n;
     if (g.nranks > 1) {
@@ -1600,6 +1694,24 @@ static void write_diag(const Grid& g, const Config& c, int step, double time,
     double chi = (std::fabs(dTdz) > 1e-12) ? -qflux / dTdz : 0.0;
     double total = sumE2 + kin;
 
+    // Phase-averaged field energy density.  W/nTe oscillates at 2*omega_pe,
+    // so a single sample is not a meaningful saturation level.  Keep a
+    // boxcar of the last `win` diagnostic samples, with `win` defaulting to
+    // one plasma period 2*pi/(dt*diag_every).
+    static std::vector<double> w_hist;
+    if (header) w_hist.clear();
+    int win = c.w_avg_samples;
+    if (win <= 0) {
+        double per = 2.0 * PI / std::max(c.dt * (double)c.diag_every, 1e-9);
+        win = (int)std::ceil(per);
+        if (win < 1) win = 1;
+    }
+    w_hist.push_back(W);
+    if ((int)w_hist.size() > win) w_hist.erase(w_hist.begin());
+    double w_avg = 0.0;
+    for (double v : w_hist) w_avg += v;
+    w_avg /= (double)w_hist.size();
+
     if (!std::isfinite(total) || !std::isfinite(maxE)) {
         fprintf(stderr, "Non-finite diagnostic at step %d (rank %d)\n",
                 step, g.rank);
@@ -1615,14 +1727,14 @@ static void write_diag(const Grid& g, const Config& c, int step, double time,
             fprintf(f, "step,time,field_energy,kinetic_energy,total_energy,"
                        "W_over_nTe,maxE,qz,chi_eff,cavitons,"
                        "n_electron,n_ion,n_beam,phi_k1_re,phi_k1_im,"
-                       "phi_k1_abs\n");
+                       "phi_k1_abs,W_over_nTe_avg\n");
         }
         double phi_k1_abs = std::sqrt(phi_k1_re * phi_k1_re
                                     + phi_k1_im * phi_k1_im);
         fprintf(f, "%d,%.10e,%.10e,%.10e,%.10e,%.10e,%.10e,%.10e,"
-                   "%.10e,%d,%lld,%lld,%lld,%.10e,%.10e,%.10e\n",
+                   "%.10e,%d,%lld,%lld,%lld,%.10e,%.10e,%.10e,%.10e\n",
                 step, time, sumE2, kin, total, W, maxE, qflux, chi, cav,
-                ne, ni, nb, phi_k1_re, phi_k1_im, phi_k1_abs);
+                ne, ni, nb, phi_k1_re, phi_k1_im, phi_k1_abs, w_avg);
         fclose(f);
     }
 }
