@@ -1,0 +1,68 @@
+#!/bin/bash
+#PBS -N pic_v100
+#PBS -q a6500g10q
+#PBS -l walltime=72:00:00
+#PBS -l select=1:ncpus=1:ngpus=1
+#PBS -j oe
+#PBS -o pic_v100.log
+#
+# PBS Pro template for one Tesla V100-SXM2-32GB on the NSU Apollo 6500.
+# The node exposes eight V100 cards; request exactly one so the job can start
+# without waiting for the whole node.
+#
+# The walltime above is the current temporary cap of 72 h; shorten it for
+# short runs (the route queue sends the job to the matching short/middle/long
+# destination):
+#     qsub -l walltime=02:00:00 scripts/submit_v100.pbs
+# Submit the smoke test:
+#     qsub scripts/submit_v100.pbs
+# Submit a different configuration:
+#     qsub -v PIC_CONFIG=configs/v100_prod.cfg scripts/submit_v100.pbs
+#
+# Site notes (checked on clu.nusc.ru, 2026-12):
+#   * execution queues are route-only, so jobs must be submitted to the route
+#     queue a6500g10q (short/middle/long destinations);
+#   * the GPU resource is called "ngpus", not "gpus";
+#   * CUDA 12.6 lives in /usr/local/cuda and is visible only on compute nodes;
+#   * the MPI implementation is Intel MPI 5.0.1 (mpicxx -show, not
+#     --showme:compile).
+
+set -euo pipefail
+cd "${PBS_O_WORKDIR:-$PWD}"
+
+# CUDA is not on the login node and there is no usable CUDA module here; use
+# the toolkit installed on the GPU nodes directly.
+export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
+export PATH="$CUDA_HOME/bin:$PATH"
+
+# Intel MPI 5 defaults to a fabric that is unnecessary (and sometimes
+# unavailable) for a single-node, single-rank job.
+export I_MPI_FABRICS="${I_MPI_FABRICS:-shm}"
+
+export ARCH="${ARCH:-sm_70}"
+export JOBS="${JOBS:-4}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
+export PIC_DEVICE="${PIC_DEVICE:-0}"
+export PIC_CONFIG="${PIC_CONFIG:-configs/v100_smoke.cfg}"
+
+echo "Job ${PBS_JOBID:-<interactive>} on $(hostname)"
+echo "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-<unset>}"
+echo "CUDA_HOME=$CUDA_HOME"
+"$CUDA_HOME/bin/nvcc" --version | tail -n 2
+
+# Validate the toolchain on the allocated GPU node.  The login node has no
+# nvcc, so this and the build below must not be run before qsub.
+./scripts/build_v100.sh
+
+# Compile and link for the target GPU.  These commands used to live in
+# build_v100.sh; they are here because nvcc is available only inside the job.
+echo "Compiling and linking $ARCH with $JOBS jobs"
+make clean
+make ARCH="$ARCH" -j"$JOBS"
+
+# Cheap on-node checks first: the periodic energy-conservation case validates
+# the Poisson/FFT path on the actual GPU.  Set PIC_SKIP_CHECK=1 to skip.
+if [ "${PIC_SKIP_CHECK:-0}" != "1" ]; then
+    ./scripts/run_v100.sh configs/smoke_periodic.cfg
+fi
+./scripts/run_v100.sh "$PIC_CONFIG"
